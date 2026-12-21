@@ -283,7 +283,15 @@ def verify_chain(root:str|Path,*,restore_to:str|Path|None=None)->dict:
         if folder==dest or folder in dest.parents:
             raise ValueError("Restore must not be inside the immutable archive tree")
         return _load_verified(paths,docs,dest)
-    with tempfile.TemporaryDirectory(prefix="fql-incremental-roundtrip-") as staging:
+    # Restore staging must not live on /tmp: it is a small tmpfs under
+    # PrivateTmp and the restored DB outgrows it (sqlite "disk is full"
+    # at verify time). Stage beside the archive tree instead, which is
+    # on the same real disk and inside the unit ReadWritePaths.
+    try:
+        staging_ctx=tempfile.TemporaryDirectory(prefix=".fql-incremental-roundtrip-",dir=folder.parent)
+    except OSError:
+        staging_ctx=tempfile.TemporaryDirectory(prefix="fql-incremental-roundtrip-")
+    with staging_ctx as staging:
         result=_load_verified(paths,docs,Path(staging)/"restored.sqlite3")
     result["archive_root"]=str(folder)
     result["compressed_total_bytes"]=sum(x["gzip_bytes"] for x in docs)
