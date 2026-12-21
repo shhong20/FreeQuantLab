@@ -1,0 +1,13 @@
+[Unit]
+Description=Record FreeQuantLab watchdog failure marker for %i
+
+[Service]
+Type=oneshot
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/home/hong/apps/FreeQuantLab/state
+ExecStart=/bin/sh -c 'printf "%%s %%s FAILED\n" "$$(date -Is)" "%i" >> /home/hong/apps/FreeQuantLab/state/watchdog-failures.log; echo "WATCHDOG FAILURE MARKER: %i"'
+StandardOutput=journal
+StandardError=journal

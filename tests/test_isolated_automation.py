@@ -301,3 +301,20 @@ def test_isolated_watchdog_warns_when_historical_market_archive_not_caught_up(po
                for x in result["alerts"])
     assert result["real_orders_enabled"] is False
     assert not archive.exists()
+
+
+def test_isolated_watchdog_main_exit_code_reflects_alerts(monkeypatch):
+    from quantlab import isolated_watchdog as iw
+    base={"status":"COLLECTING","active_alerts":0,
+          "windows_delivery":{"delivery_failed":0}}
+    monkeypatch.setattr(iw,"check_isolated",lambda **kw: dict(base))
+    assert iw.main([])==0
+    monkeypatch.setattr(iw,"check_isolated",lambda **kw: {
+        **base,"status":"WAITING_FIRST_DUE"})
+    assert iw.main([])==0
+    monkeypatch.setattr(iw,"check_isolated",lambda **kw: {
+        **base,"status":"WARNING","active_alerts":4})
+    assert iw.main([])==2
+    monkeypatch.setattr(iw,"check_isolated",lambda **kw: {
+        **base,"active_alerts":1})
+    assert iw.main([])==2

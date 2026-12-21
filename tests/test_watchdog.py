@@ -169,6 +169,7 @@ def test_dashboard_outage_is_independent_alert(ledger,tmp_path):
             report_dir=tmp_path/"reports",now=T20,
             windows_notifications=False,health_check=lambda:False)
     assert r["active_alerts"]==1
+    assert r["status"]=="WARNING"
     assert r["alert_transitions"][0]["code"]=="DASHBOARD_UNREACHABLE"
 
 
@@ -200,4 +201,18 @@ def test_auto_watchdog_services_are_durable_local_only_when_windows_unreachable(
         assert "NoNewPrivileges=true" in data
         assert "ProtectSystem=strict" in data
         assert "ReadWritePaths=" in data
+        assert "OnFailure=freequant-watchdog-failure@" in data
         assert "state" in line and "report" in line
+
+
+def test_watchdog_main_exit_code_reflects_alerts(monkeypatch):
+    from quantlab import watchdog as wd
+    base={"status":"OK","active_alerts":0,
+          "windows_delivery":{"delivery_failed":0}}
+    monkeypatch.setattr(wd,"check",lambda **kw: dict(base))
+    assert wd.main([])==0
+    monkeypatch.setattr(wd,"check",lambda **kw: {
+        **base,"status":"WARNING","active_alerts":4})
+    assert wd.main([])==2
+    monkeypatch.setattr(wd,"check",lambda **kw: {**base,"active_alerts":1})
+    assert wd.main([])==2

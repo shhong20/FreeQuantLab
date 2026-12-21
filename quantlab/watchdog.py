@@ -353,6 +353,16 @@ def check(
     transitions = persist_alert_transitions(state_db, alerts, now=instant)
     delivery = deliver_pending(state_db, toast=windows_notifications, now=instant)
     inbox_file = export_alert_history(state_db, Path(state_db).with_name(Path(state_db).stem + "-history.json"), now=instant)
+    if state == "OK" and (
+        transitions["active_alerts"] > 0
+        or delivery["delivery_failed"] > 0
+        or (compliance is not None and compliance.get("status") in (
+            "BREACH_OR_MISSING", "INVALID_LEDGER",
+            "INVALID_PROTOCOL_IDENTITY", "UNAVAILABLE"))
+    ):
+        # Active alerts must surface in the top-level status and exit code,
+        # never hide behind OK. Alert judgement itself is unchanged.
+        state = "WARNING"
     return {
         "status":state,
         "checked_at_utc":instant.astimezone(timezone.utc).isoformat(),
@@ -388,7 +398,7 @@ def main(argv=None):
             protocol_path=args.protocol,
         )
         print(json.dumps(result,ensure_ascii=False,indent=2))
-        return 0 if result["status"]=="OK" and result["windows_delivery"]["delivery_failed"]==0 else 2
+        return 0 if result["status"]=="OK" and result["active_alerts"]==0 and result["windows_delivery"]["delivery_failed"]==0 else 2
     except (OSError,sqlite3.Error,ValueError,RuntimeError) as exc:
         print(f"WATCHDOG FAILED CLOSED: {type(exc).__name__}: {exc}",file=sys.stderr)
         return 2

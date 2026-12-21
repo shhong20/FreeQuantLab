@@ -1,6 +1,7 @@
 [Unit]
 Description=FreeQuantLab forward observation daily watchdog and local alerts
 Documentation=https://github.com/shhong20/FreeQuantLab
+OnFailure=freequant-watchdog-failure@%n.service
 After=freequant-dashboard.service
 Wants=freequant-dashboard.service
 

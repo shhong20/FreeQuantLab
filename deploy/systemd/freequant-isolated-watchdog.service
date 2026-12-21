@@ -1,6 +1,7 @@
 [Unit]
 Description=Independent Exaone/Qlib virtual-lane due-date and model integrity watchdog
 Documentation=https://github.com/shhong20/FreeQuantLab
+OnFailure=freequant-watchdog-failure@%n.service
 
 [Service]
 Type=oneshot

@@ -175,6 +175,10 @@ def check_isolated(
     )
     transitions = persist_alert_transitions(state_db, result["alerts"], now=current)
     delivery = deliver_pending(state_db, toast=windows_notifications, now=current)
+    if delivery["delivery_failed"] > 0 and result["status"] in (
+        "COLLECTING", "WAITING_FIRST_DUE"
+    ):
+        result["status"] = "WARNING"
     inbox = export_alert_history(
         state_db, Path(state_db).with_name(Path(state_db).stem + "-history.json"),
         now=current,
@@ -209,8 +213,9 @@ def main(argv=None) -> int:
             archive_db=args.archive_db,
         )
         print(json.dumps(result,ensure_ascii=False,indent=2))
-        return 2 if result["status"] == "DEGRADED" or (
-            result["windows_delivery"]["delivery_failed"] > 0
+        return 2 if result["status"] in ("DEGRADED", "WARNING") or (
+            result["active_alerts"] > 0
+            or result["windows_delivery"]["delivery_failed"] > 0
         ) else 0
     except (OSError, RuntimeError, ValueError, KeyError, sqlite3.Error) as exc:
         print("ISOLATED WATCHDOG FAILED CLOSED: "
