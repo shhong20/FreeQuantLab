@@ -31,8 +31,15 @@ DEFAULT_SOURCE="/home/hong/apps/FreeQuantLab/state/microstructure/incremental"
 DEFAULT_DEST="/mnt/d/FreeQuantLab-Backups/websocket-incremental"
 DEFAULT_REPORTS="/home/hong/apps/FreeQuantLab/state/microstructure/backup-receipts"
 MAX_BATCHES=6
-MAX_SESSIONS=20
-MAX_ARCHIVE_BYTES=256*1024*1024
+# Each batch triggers full-chain restore verification, whose cost grows
+# with the whole archive; four day-scoped batches per hourly cycle keep a
+# bounded catch-up rate without multiplying redundant full restores.
+DEFAULT_BATCHES=4
+MAX_SESSIONS=100
+# The complete compressed chain is ~0.55GB at current capture volume; the
+# former 256MB cap would re-stall the backup before backlog catch-up ends.
+# Still bounded, and MIN_FREE_BYTES below remains the disk guard.
+MAX_ARCHIVE_BYTES=2*1024*1024*1024
 MIN_FREE_BYTES=2*1024*1024*1024
 # A collection session can finish while full source+D recovery is running.
 # Preserve a small, explicitly unmirrored backlog without reporting a
@@ -70,7 +77,7 @@ def run_backup_cycle(*,live_db:str|Path=DEFAULT_DB,
                      archive_root:str|Path=DEFAULT_SOURCE,
                      mirror_root:str|Path=DEFAULT_DEST,
                      report_root:str|Path=DEFAULT_REPORTS,
-                     max_batches:int=MAX_BATCHES,
+                     max_batches:int=DEFAULT_BATCHES,
                      max_sessions:int=MAX_SESSIONS,
                      max_archive_bytes:int=MAX_ARCHIVE_BYTES,
                      min_free_bytes:int=MIN_FREE_BYTES,
@@ -214,7 +221,7 @@ def main(argv=None)->int:
     ap.add_argument("--archive-root",default=DEFAULT_SOURCE)
     ap.add_argument("--mirror-root",default=DEFAULT_DEST)
     ap.add_argument("--report-root",default=DEFAULT_REPORTS)
-    ap.add_argument("--max-batches",type=int,default=MAX_BATCHES)
+    ap.add_argument("--max-batches",type=int,default=DEFAULT_BATCHES)
     ap.add_argument("--max-sessions",type=int,default=MAX_SESSIONS)
     args=ap.parse_args(argv)
     try:

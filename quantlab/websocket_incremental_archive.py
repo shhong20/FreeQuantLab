@@ -291,6 +291,14 @@ def verify_chain(root:str|Path,*,restore_to:str|Path|None=None)->dict:
     return result
 
 
+def _stale_running(row,limit_day:str)->bool:
+    # Capture sessions are bounded (30s intended). A RUNNING row started on
+    # an earlier UTC day than the archive cutoff can never finalize: the
+    # collector died with the host before its finalize UPDATE. Such a row
+    # must not head-of-line block every later finalized session forever.
+    return row[3]=="RUNNING" and row[2] is None and _utc_day(row[1])<limit_day
+
+
 def add_segment(*,live_db:str|Path,root:str|Path,through_date:str|None=None,
                 max_sessions:int=20)->dict:
     source=Path(live_db).resolve()
@@ -328,15 +336,23 @@ def add_segment(*,live_db:str|Path,root:str|Path,through_date:str|None=None,
                 "ORDER BY started_ms,id"
             )
             selected=[]
+            skipped_stale=[]
             seen_prior=0
             chosen_day=None
             for row in cursor:
                 key=_key(row)
                 if previous is not None and key<=previous:
-                    seen_prior+=1
+                    # Stale RUNNING rows skipped by earlier segments stay
+                    # outside the archived-prefix count. If one ever does
+                    # finalize, the watermark check below fails closed.
+                    if not _stale_running(row,limit.isoformat()):
+                        seen_prior+=1
                     continue
                 day=_utc_day(row[1])
                 if day>limit.isoformat():break
+                if _stale_running(row,limit.isoformat()):
+                    skipped_stale.append(row[0])
+                    continue
                 if row[3]=="RUNNING" or row[2] is None:break
                 if chosen_day is not None and day!=chosen_day:break
                 chosen_day=day
@@ -348,6 +364,7 @@ def add_segment(*,live_db:str|Path,root:str|Path,through_date:str|None=None,
                 return {"status":"NO_NEW_ELIGIBLE_FINALIZED_SESSIONS",
                         "archived_segments":len(docs),"sessions_already_archived":count,
                         "through_utc_date":limit.isoformat(),
+                        "skipped_stale_running_sessions":len(skipped_stale),
                         "source_untouched":True}
             stage=Path(tempfile.mkdtemp(prefix=".stage-",dir=archive_root))
             os.chmod(stage,0o700)
@@ -362,6 +379,7 @@ def add_segment(*,live_db:str|Path,root:str|Path,through_date:str|None=None,
                     "prior_manifest_sha256":prev_hash,
                     "source_session_count_through_last":count+len(selected),
                     "payload":PAYLOAD,"orders_enabled":False,
+                    "skipped_stale_running_session_ids":skipped_stale,
                     "source_rows_never_deleted":True,"no_automatic_retention":True,
                     **stats,
                 }
@@ -392,6 +410,7 @@ def add_segment(*,live_db:str|Path,root:str|Path,through_date:str|None=None,
                 "uncompressed_bytes":stats["plaintext_bytes"],
                 "compression_ratio":stats["gzip_bytes"]/stats["plaintext_bytes"],
                 "total_archived_sessions":count+len(selected),
+                "skipped_stale_running_sessions":len(skipped_stale),
                 "source_untouched":True,"real_orders_enabled":False}
 
 

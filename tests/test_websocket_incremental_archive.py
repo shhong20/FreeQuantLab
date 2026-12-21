@@ -216,3 +216,26 @@ def test_no_future_day_and_empty_source_fail_closed(tmp_path):
         add_segment(live_db=source,root=tmp_path/"out",through_date="2100-01-01")
     with pytest.raises(FileNotFoundError,match="missing"):
         add_segment(live_db=tmp_path/"missing.db",root=tmp_path/"out")
+
+
+def test_stale_running_session_does_not_block_later_sessions(tmp_path):
+    live=tmp_path/"live.db"
+    add_session(live,number=0,unfinished=True)  # collector died mid-capture
+    add_session(live,number=1)
+    add_session(live,number=2)
+    root=tmp_path/"segments"
+    # Same UTC day as the cutoff: still treated as possibly live, held back.
+    held=add_segment(live_db=live,root=root,through_date=TODAY,max_sessions=10)
+    assert held["status"]=="NO_NEW_ELIGIBLE_FINALIZED_SESSIONS"
+    # Next UTC day the 30s session is provably dead; later sessions seal.
+    r=add_segment(live_db=live,root=root,through_date="2026-10-22",max_sessions=10)
+    assert r["new_sessions"]==2
+    assert r["skipped_stale_running_sessions"]==1
+    manifest=json.loads((root/"seg-000001"/MANIFEST).read_text())
+    assert manifest["skipped_stale_running_session_ids"]==["fixture-0"]
+    assert verify_chain(root)["sessions"]==2
+    # Resume past the skipped row keeps the watermark accounting exact.
+    add_session(live,number=3)
+    r=add_segment(live_db=live,root=root,through_date="2026-10-22",max_sessions=10)
+    assert r["new_sessions"]==1 and r["total_archived_sessions"]==3
+    assert verify_chain(root)["sessions"]==3

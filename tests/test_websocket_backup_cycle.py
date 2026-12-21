@@ -126,7 +126,7 @@ def test_missing_volume_and_invalid_limits_never_publish(tmp_path):
     with pytest.raises(ValueError,match="Invalid bounded"):
         cycle.run_backup_cycle(max_batches=0)
     with pytest.raises(ValueError,match="Invalid bounded"):
-        cycle.run_backup_cycle(max_sessions=99)
+        cycle.run_backup_cycle(max_sessions=101)
     with pytest.raises(FileNotFoundError):
         cycle.run_backup_cycle(live_db=tmp_path/"missing",
                                archive_root=tmp_path/"none",
@@ -142,7 +142,7 @@ def test_service_isolated_no_sudo_and_reboot_catchup():
     assert "NoNewPrivileges=true" in service
     assert "ProtectSystem=strict" in service
     assert "ReadWritePaths=/home/hong/apps/FreeQuantLab/state/microstructure /mnt/d/FreeQuantLab-Backups" in service
-    assert "TimeoutStartSec=300" in service
+    assert "TimeoutStartSec=3600" in service
     assert "OnCalendar=*-*-* *:45:00" in timer
     assert "OnBootSec=15min" in timer and "Persistent=true" in timer
     assert "freequant-shadow" not in service
