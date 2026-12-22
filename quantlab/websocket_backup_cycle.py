@@ -31,9 +31,10 @@ DEFAULT_SOURCE="/home/hong/apps/FreeQuantLab/state/microstructure/incremental"
 DEFAULT_DEST="/mnt/d/FreeQuantLab-Backups/websocket-incremental"
 DEFAULT_REPORTS="/home/hong/apps/FreeQuantLab/state/microstructure/backup-receipts"
 MAX_BATCHES=6
-# Each batch triggers full-chain restore verification, whose cost grows
-# with the whole archive; four day-scoped batches per hourly cycle keep a
-# bounded catch-up rate without multiplying redundant full restores.
+# Batches seal with segment-level verification only; exactly one full-chain
+# restore runs per cycle (the source checkpoint below). Re-restoring the
+# whole growing chain per batch and again on the mirror made the cycle
+# exceed its hour once the chain passed ~75 segments.
 DEFAULT_BATCHES=4
 MAX_SESSIONS=100
 # The complete compressed chain is ~0.55GB at current capture volume; the
@@ -127,27 +128,36 @@ def run_backup_cycle(*,live_db:str|Path=DEFAULT_DB,
             _preflight(live,source,dest,min_free_bytes=min_free_bytes,
                        max_archive_bytes=max_archive_bytes)
             result=add_segment(live_db=live,root=source,through_date=through,
-                               max_sessions=max_sessions)
+                               max_sessions=max_sessions,defer_full_verify=True)
             if result["status"]=="NO_NEW_ELIGIBLE_FINALIZED_SESSIONS":
                 break
-            if result["status"]!="NEW_INCREMENTAL_SEGMENT_SEALED_AND_RESTORED":
+            if result["status"]!="NEW_INCREMENTAL_SEGMENT_SEALED_SEGMENT_VERIFIED":
                 raise ValueError("Unexpected source seal result")
             new_sessions+=result["new_sessions"]
             new_frames+=result["new_frames"]
             segments_created+=1
             batches+=1
-        # A fresh full SQLite recovery checkpoint validates ALL source
-        # frames before choosing the accelerated MIRROR path.
+        # The cycle's single full SQLite recovery: validates ALL source
+        # frames (including segments sealed above) before mirroring. If a
+        # checkpoint for this exact chain already exists it is reused only
+        # after seal+fingerprint binding, with no redundant restore.
         source_checkpoint=create_checkpoint(source)
         remote_copy=mirror(source_root=source,dest_root=dest,
                            max_segments=12,
                            use_verified_source_checkpoint=True)
-        # Full mirror recovery ran and verified each raw SHA and FK.
+        # Mirror is either fully restored itself or proven byte-identical
+        # to the source chain restored above; both bind every raw SHA.
         if (remote_copy["missing_source_segments_to_copy"]!=0 or
-            not remote_copy["destination_full_restore_performed"] or
-            remote_copy["status"]!="SEPARATE_MOUNT_MIRROR_RESTORED_AND_VERIFIED"):
+            not (remote_copy["destination_full_restore_performed"]
+                 or remote_copy["destination_byte_identical_to_verified_source"]) or
+            remote_copy["status"] not in (
+                "SEPARATE_MOUNT_MIRROR_RESTORED_AND_VERIFIED",
+                "SEPARATE_MOUNT_MIRROR_VERIFIED_BYTE_IDENTICAL")):
             raise ValueError("Backup mirror not completely copied and recovered")
-        target_checkpoint=create_checkpoint(dest)
+        # Reuse the mirror proof for the destination checkpoint; it is
+        # accepted only if fingerprint+seals match the destination chain.
+        target_checkpoint=create_checkpoint(
+            dest,proof=remote_copy["mirror_recovery"])
         gap=measure_gap(live_db=live,archive_root=source,mirror_root=dest)
         # Fresh sessions can finish DURING full source/mirror verification.
         # Distinguish those from pre-existing missed/invalid evidence. Do
@@ -187,6 +197,12 @@ def run_backup_cycle(*,live_db:str|Path=DEFAULT_DB,
             "final_mirror_checkpoint_status":target_checkpoint["status"],
             "mirror_total_segments":remote_copy["mirrored_segments"],
             "mirror_total_frames_restored":remote_copy["mirror_recovery"]["frames"],
+            "source_full_recovery_performed_in_cycle":bool(
+                source_checkpoint.get("full_recovery_performed")),
+            "destination_full_restore_performed":remote_copy[
+                "destination_full_restore_performed"],
+            "destination_byte_identical_to_verified_source":remote_copy[
+                "destination_byte_identical_to_verified_source"],
             "mirror_original_raw_SHA256":"PASS",
             "gap_at_receipt":gap,
             "source_and_mirror_both_on_one_computer":True,

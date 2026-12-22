@@ -140,7 +140,7 @@ def test_mirror_refuses_backup_target_with_divergent_preexisting_segment(tmp_pat
     # Never silently correct or overwrite the tampered backup.
     assert json.loads(manifest.read_text())["utc_date"]=="2011-01-01"
 
-def test_fast_source_checkpoint_still_requires_full_destination_reconstruction(tmp_path,monkeypatch):
+def test_fast_source_checkpoint_destination_byte_identical_no_redundant_restore(tmp_path,monkeypatch):
     from quantlab.websocket_archive_checkpoint import create_checkpoint
     from quantlab import websocket_archive_mirror as mod
     live,src,dest=setup(tmp_path,3)
@@ -148,20 +148,19 @@ def test_fast_source_checkpoint_still_requires_full_destination_reconstruction(t
         mirror(source_root=src,dest_root=dest,require_other_mount=False,
                use_verified_source_checkpoint=True)
     create_checkpoint(src)
-    original=mod.verify_chain
-    checks=[]
-    def spy(path,**kwargs):
-        checks.append(str(path))
-        # Source no longer redundantly restored. Dest MUST restore.
-        assert str(Path(path).resolve())!=str(src.resolve())
-        return original(path,**kwargs)
-    monkeypatch.setattr(mod,"verify_chain",spy)
+    def forbidden(path,**kwargs):
+        raise AssertionError("byte-identical destination must not be re-restored")
+    monkeypatch.setattr(mod,"verify_chain",forbidden)
     result=mirror(source_root=src,dest_root=dest,require_other_mount=False,
                   use_verified_source_checkpoint=True)
     assert result["source_full_restore_skipped_using_checkpoint"] is True
-    assert result["destination_full_restore_performed"]
+    assert result["destination_full_restore_performed"] is False
+    assert result["destination_byte_identical_to_verified_source"] is True
     assert result["mirror_recovery"]["frames"]==21
-    assert checks and all(str(dest)==x for x in checks)
+    # Independent full reconstruction of the destination still works and
+    # agrees with the byte-identity proof.
+    monkeypatch.undo()
+    assert verify_chain(dest)["frames"]==21
 
 
 def test_fast_source_checkpoint_invalid_after_new_append(tmp_path):

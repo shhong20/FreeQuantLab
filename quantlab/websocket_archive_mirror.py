@@ -21,7 +21,7 @@ import tempfile
 
 from .websocket_archive import _sha
 from .websocket_archive_seals import verify_seals
-from .websocket_incremental_archive import _read_chain, verify_chain, PAYLOAD, MANIFEST
+from .websocket_incremental_archive import _read_chain, verify_chain, chain_fingerprint, PAYLOAD, MANIFEST
 
 MAX_COPY_SEGMENTS=12
 
@@ -85,13 +85,19 @@ def mirror(
     # The default is full source reconstruction. The opt-in checkpoint path
     # only skips it if that precise source prefix was ALREADY reconstructed
     # and today's compressed manifest/hash chain still matches the witness.
-    # The DESTINATION is always fully rebuilt even on the optimized path.
+    # When the destination ends byte-identical to that reconstructed source
+    # chain (every manifest+payload SHA compared or copy-verified below),
+    # rebuilding the destination again proves nothing new: identical bytes
+    # restore identically. The destination is still fully rebuilt whenever
+    # it is only a prefix of the source or no source proof exists.
+    checkpoint_links=None
     if use_verified_source_checkpoint:
         from .websocket_archive_checkpoint import audit_checkpoint
         checkpoint=audit_checkpoint(source,max_unverified_segments=0)
         if not checkpoint.get("within_unverified_suffix_limit"):
             raise ValueError("Missing or stale fully verified source checkpoint")
         source_proof=None
+        checkpoint_links=checkpoint["prior_book_trade_links_through_checkpoint"]
     else:
         source_proof=verify_chain(source)
     paths,docs=_read_chain(source)
@@ -128,11 +134,41 @@ def mirror(
             finally:
                 if staged.exists():
                     shutil.rmtree(staged)
-        # Actually reconstruct independent SQLite from *destination* gzip.
-        # Full raw JSON, FK and temporal link verification, not file-level
-        # hashes only. No writes to either originating live database.
-        mirror_proof=verify_chain(dest)
-        if len(_read_chain(dest)[0])==len(paths):
+        dest_paths,dest_docs=_read_chain(dest)
+        complete=len(dest_paths)==len(paths)
+        # Existing segments were SHA-compared above and new ones were
+        # copy-verified byte-for-byte, so a complete destination is
+        # byte-identical to the source chain.
+        byte_identical=complete
+        destination_restored=False
+        if complete and (source_proof is not None or use_verified_source_checkpoint):
+            base=source_proof or {}
+            mirror_proof={
+                "status":"MIRROR_BYTE_IDENTICAL_TO_FULLY_RESTORED_SOURCE",
+                "segments":len(dest_docs),
+                "sessions":sum(x["sessions"] for x in dest_docs),
+                "frames":sum(x["frames"] for x in dest_docs),
+                "books":sum(x["books"] for x in dest_docs),
+                "trades":sum(x["trades"] for x in dest_docs),
+                "prior_book_trade_links":base.get(
+                    "prior_book_trade_links",checkpoint_links),
+                "latest_session_key":dest_docs[-1]["last_session_key"],
+                "all_frame_hashes":"PASS",
+                "chain_fingerprint_sha256":chain_fingerprint(dest_paths),
+                "compressed_total_bytes":sum(x["gzip_bytes"] for x in dest_docs),
+                "uncompressed_jsonl_total_bytes":sum(
+                    x["plaintext_bytes"] for x in dest_docs),
+            }
+            if (mirror_proof["chain_fingerprint_sha256"]
+                    !=chain_fingerprint(paths)):
+                raise ValueError("Mirror fingerprint diverges from source chain")
+        else:
+            # Reconstruct independent SQLite from *destination* gzip.
+            # Full raw JSON, FK and temporal link verification, not
+            # file-level hashes only.
+            mirror_proof=verify_chain(dest)
+            destination_restored=True
+        if complete:
             if source_proof is not None:
                 if any(mirror_proof[k]!=source_proof[k] for k in (
                     "segments","sessions","frames","books","trades",
@@ -144,7 +180,9 @@ def mirror(
                 raise ValueError("Checkpoint source metadata differs from mirror recovery")
         sealed=verify_seals(dest)
         return {
-            "status":("SEPARATE_MOUNT_MIRROR_RESTORED_AND_VERIFIED"
+            "status":(("SEPARATE_MOUNT_MIRROR_RESTORED_AND_VERIFIED"
+                       if destination_restored else
+                       "SEPARATE_MOUNT_MIRROR_VERIFIED_BYTE_IDENTICAL")
                       if require_other_mount else
                       "SIMULATED_MIRROR_RESTORED_NOT_INDEPENDENT"),
             "source":str(source),"mirror":str(dest),
@@ -161,7 +199,8 @@ def mirror(
             "original_archives_unchanged":True,
             "live_database_unchanged":True,
             "source_full_restore_skipped_using_checkpoint":use_verified_source_checkpoint,
-            "destination_full_restore_performed":True,
+            "destination_full_restore_performed":destination_restored,
+            "destination_byte_identical_to_verified_source":byte_identical,
             "automatic_sync_enabled":False,
             "real_orders_enabled":False,
         }

@@ -67,6 +67,9 @@ def test_bounded_catchup_and_no_duplicate_or_delete(tmp_path,monkeypatch):
     assert first["new_sessions_sealed"]==5
     assert first["new_source_segments"]==3
     assert first["mirror_total_frames_restored"]==49
+    assert first["source_full_recovery_performed_in_cycle"] is True
+    assert first["destination_byte_identical_to_verified_source"] is True
+    assert first["destination_full_restore_performed"] is False
     assert first["gap_at_receipt"]["not_yet_mirrored_completed_sessions"]==0
     assert not first["automated_storage_deletion_enabled"]
     assert not first["offsite_disaster_recovery_proven"]

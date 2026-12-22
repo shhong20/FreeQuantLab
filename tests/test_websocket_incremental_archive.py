@@ -239,3 +239,39 @@ def test_stale_running_session_does_not_block_later_sessions(tmp_path):
     r=add_segment(live_db=live,root=root,through_date="2026-10-22",max_sessions=10)
     assert r["new_sessions"]==1 and r["total_archived_sessions"]==3
     assert verify_chain(root)["sessions"]==3
+
+
+def test_deferred_batches_seal_with_segment_verification_only(tmp_path,monkeypatch):
+    from quantlab import websocket_incremental_archive as mod
+    live=tmp_path/"source.sqlite"
+    seed(live,5)
+    root=tmp_path/"incremental"
+    def forbidden(path,**kwargs):
+        raise AssertionError("deferred batch must not full-restore the chain")
+    monkeypatch.setattr(mod,"verify_chain",forbidden)
+    a=add_segment(live_db=live,root=root,through_date=TODAY,max_sessions=2,
+                  defer_full_verify=True)
+    b=add_segment(live_db=live,root=root,through_date=TODAY,max_sessions=2,
+                  defer_full_verify=True)
+    assert a["status"]=="NEW_INCREMENTAL_SEGMENT_SEALED_SEGMENT_VERIFIED"
+    assert a["full_chain_restore_performed"] is False
+    assert b["total_archived_sessions"]==4
+    monkeypatch.undo()
+    # The cycle's single final full restore still validates everything.
+    verified=verify_chain(root)
+    assert verified["sessions"]==4 and verified["frames"]==28
+    assert len(verified["chain_fingerprint_sha256"])==64
+
+
+def test_segment_verification_rejects_wrong_boundary(tmp_path):
+    from quantlab.websocket_incremental_archive import _verify_new_segment,_read_chain
+    live=tmp_path/"source.sqlite"
+    seed(live,2)
+    root=tmp_path/"incremental"
+    add_segment(live_db=live,root=root,through_date=TODAY,max_sessions=1)
+    add_segment(live_db=live,root=root,through_date=TODAY,max_sessions=1)
+    paths,docs=_read_chain(root)
+    with pytest.raises(ValueError,match="nonmonotone|out-of-order"):
+        _verify_new_segment(paths[1],docs[1],
+                            previous_key=docs[0]["last_session_key"],
+                            previous_frame_seq=10**9)

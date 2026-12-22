@@ -84,34 +84,54 @@ def _load(path:Path)->dict:
     return data
 
 
-def create_checkpoint(root:str|Path)->dict:
+def create_checkpoint(root:str|Path,*,proof:dict|None=None)->dict:
     archive=Path(root).resolve()
     paths,docs=_read_chain(archive)
     if not paths:
         raise ValueError("No source archive segments")
-    # ALWAYS full recovery, hashes and causal links before writing the proof.
-    proof=verify_chain(archive)
+    # Seal check binds every payload byte to its manifest; the fingerprint
+    # binds the ordered manifest chain. A proof is only reused when both
+    # match this exact chain, so reuse cannot bless different bytes.
     seals=verify_seals(archive)
+    fingerprint=_prefix_fingerprint(paths,len(paths))
+    checkpoint_dir=_checkpoints_dir(archive)
+    final=checkpoint_dir/f"verified-through-{len(paths):06d}.json"
+    if final.exists():
+        old=_load(final)
+        if (old["prefix_manifest_fingerprint_sha256"]!=fingerprint
+            or old["frames_through_checkpoint"]!=seals["archived_frames"]
+            or old["sessions_through_checkpoint"]!=seals["archived_sessions"]
+            or old["compressed_bytes_through_checkpoint"]!=seals["compressed_bytes"]):
+            raise ValueError("Checkpoint prefix diverges; refusing replacement")
+        return {
+            "status":"EXISTING_FULL_CHECKPOINT_PRESERVED",
+            "checkpoint":str(final),"checkpoint_sha256":_sha(final),
+            "segments":len(paths),"whole_chain_recovered":True,
+            "full_recovery_performed":False,
+            "proof_reused_from_identical_chain":True,
+            "source_unchanged":True,
+        }
+    if proof is not None:
+        if (proof.get("chain_fingerprint_sha256")!=fingerprint
+            or proof.get("segments")!=len(paths)
+            or proof.get("sessions")!=seals["archived_sessions"]
+            or proof.get("frames")!=seals["archived_frames"]
+            or proof.get("all_frame_hashes")!="PASS"
+            or type(proof.get("prior_book_trade_links")) is not int):
+            raise ValueError("Supplied proof does not match this exact chain")
+        proof_reused=True
+    else:
+        # Full recovery, hashes and causal links before writing the proof.
+        proof=verify_chain(archive)
+        proof_reused=False
     current_paths,current_docs=_read_chain(archive)
     if (len(current_paths)!=len(paths) or
         seals["archived_frames"]!=proof["frames"] or
         seals["archived_sessions"]!=proof["sessions"] or
         _sha(current_paths[-1]/MANIFEST)!=_sha(paths[-1]/MANIFEST)):
         raise ValueError("Archive changed during checkpoint creation; retry")
-    checkpoint_dir=_checkpoints_dir(archive)
     checkpoint_dir.mkdir(mode=0o700,exist_ok=True)
     _existing(archive)
-    final=checkpoint_dir/f"verified-through-{len(paths):06d}.json"
-    if final.exists():
-        old=_load(final)
-        if old["prefix_manifest_fingerprint_sha256"]!=_prefix_fingerprint(paths,len(paths)):
-            raise ValueError("Checkpoint prefix diverges; refusing replacement")
-        return {
-            "status":"EXISTING_FULL_CHECKPOINT_PRESERVED",
-            "checkpoint":str(final),"checkpoint_sha256":_sha(final),
-            "segments":len(paths),"whole_chain_recovered":True,
-            "source_unchanged":True,
-        }
     witness={
         "schema_version":VERSION,
         "evidence":"COMPLETE_SQLITE_RECONSTRUCTION_AT_CHECKPOINT_CREATION",
@@ -120,12 +140,13 @@ def create_checkpoint(root:str|Path)->dict:
         "segment_count":len(paths),
         "last_session_key":docs[-1]["last_session_key"],
         "last_manifest_sha256":_sha(paths[-1]/MANIFEST),
-        "prefix_manifest_fingerprint_sha256":_prefix_fingerprint(paths,len(paths)),
+        "prefix_manifest_fingerprint_sha256":fingerprint,
         "compressed_bytes_through_checkpoint":seals["compressed_bytes"],
         "frames_through_checkpoint":proof["frames"],
         "sessions_through_checkpoint":proof["sessions"],
         "prior_book_trade_links_through_checkpoint":proof["prior_book_trade_links"],
         "raw_frame_hashes_verified_at_creation":True,
+        "proof_reused_from_identical_chain":proof_reused,
         "independent_offsite_anchor":False,
         "unsigned_same_machine_checkpoint":True,
         "real_orders_enabled":False,
@@ -158,7 +179,8 @@ def create_checkpoint(root:str|Path)->dict:
         "checkpoint":str(final),"checkpoint_sha256":_sha(final),
         "segments":len(paths),"sessions":proof["sessions"],
         "frames":proof["frames"],
-        "full_recovery_performed":True,
+        "full_recovery_performed":not proof_reused,
+        "proof_reused_from_identical_chain":proof_reused,
         "source_unchanged":True,
         "offsite_independence_unverified":True,
     }
@@ -224,6 +246,7 @@ def audit_checkpoint(root:str|Path,*,max_unverified_segments:int|None=None)->dic
         "currently_sealed_segments":len(paths),
         "unverified_new_segments":new,
         "fully_recovered_at_checkpoint_frames":latest["frames_through_checkpoint"],
+        "prior_book_trade_links_through_checkpoint":latest["prior_book_trade_links_through_checkpoint"],
         "current_frames_count_by_manifest":seals["archived_frames"],
         "gzip_and_manifest_SHA256":"PASS",
         "full_recovery_performed_in_this_audit":False,

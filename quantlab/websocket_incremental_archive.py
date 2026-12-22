@@ -24,7 +24,7 @@ import sqlite3
 import tempfile
 from uuid import uuid4
 
-from .websocket_microstructure import open_db
+from .websocket_microstructure import open_db,validate_frame,MAX_BOOK_TRADE_LAG_MS
 from .websocket_archive import _fsync_directory, _proof, _sha, _sqlite_stats
 
 SCHEMA=1
@@ -87,6 +87,15 @@ def _read_manifest(p:Path)->dict:
 
 def _manifest_hash(p:Path)->str:
     return _sha(p/MANIFEST)
+
+
+def chain_fingerprint(paths:list[Path])->str:
+    """Bind a proof to one exact manifest chain (same digest checkpoints use)."""
+    digest=sha256()
+    for path in paths:
+        digest.update((path.name+"\n").encode())
+        digest.update(bytes.fromhex(_manifest_hash(path)))
+    return digest.hexdigest()
 
 
 def _read_chain(root:Path)->tuple[list[Path],list[dict]]:
@@ -270,6 +279,95 @@ def _load_verified(paths:list[Path],docs:list[dict],destination:Path)->dict:
         raise
 
 
+def _verify_new_segment(folder:Path,d:dict,*,previous_key,previous_frame_seq:int)->dict:
+    """Verify one not-yet-published segment record-by-record.
+
+    Same per-record checks _load_verified+_proof apply to this segment
+    (payload/plaintext SHA via _stream_rows, raw frame SHA, frame metadata
+    via validate_frame, session frame counts, causal book links, duplicate
+    trade IDs), plus boundary order against the already-verified prefix.
+    Cross-segment duplicate trade IDs and whole-chain SQLite reconstruction
+    remain the final full verify_chain/checkpoint step of the cycle.
+    """
+    sessions={};frame_counts={};books={};trade_ids=set()
+    sessions_n=frames=books_n=trades=raw_bytes=0
+    first_key=last_key=None;first_seq=last_seq=None
+    last_frame=previous_frame_seq;seen_key=previous_key;phase="sessions"
+    for obj in _stream_rows(folder,d):
+        kind=obj.get("type");values=obj.get("values")
+        if kind=="session":
+            if phase!="sessions" or not isinstance(values,list) or len(values)!=len(SESSION_COLUMNS):
+                raise ValueError("Invalid segment session order")
+            key=_key(values)
+            if seen_key is not None and key<=seen_key:
+                raise ValueError("Duplicate/out-of-order archived session")
+            seen_key=key
+            if _utc_day(values[1])!=d["utc_date"]:
+                raise ValueError("Incremental UTC date mismatch")
+            if values[3]=="RUNNING" or values[2] is None:
+                raise ValueError("Incomplete session in sealed increment")
+            if values[0] in sessions:
+                raise ValueError("Duplicate session in segment")
+            sessions[values[0]]=values;frame_counts[values[0]]=0
+            first_key=key if first_key is None else first_key
+            last_key=key;sessions_n+=1
+        elif kind=="frame":
+            phase="frames"
+            if not isinstance(values,list) or len(values)!=len(FRAME_COLUMNS):
+                raise ValueError("Invalid archived frame")
+            seq=values[0]
+            if type(seq) is not int or seq<=last_frame:
+                raise ValueError("Duplicated/nonmonotone archived frame seq")
+            last_frame=seq
+            if first_seq is None:first_seq=seq
+            last_seq=seq
+            sid=values[1]
+            if sid not in sessions:
+                raise ValueError("Archived frame belongs to unknown session")
+            try:raw=base64.b64decode(values[-1],validate=True)
+            except (ValueError,Exception) as e:
+                raise ValueError("Invalid archived frame base64") from e
+            if sha256(raw).hexdigest()!=values[-2]:
+                raise ValueError("Raw frame SHA mismatch in incremental archive")
+            parsed=validate_frame(raw,values[2])
+            if (parsed["kind"],parsed["market"],parsed["exchange_ms"],
+                parsed["stream_type"],parsed["trade_id"])!=(values[4],values[5],values[3],values[6],values[7]):
+                raise ValueError("Archived frame metadata mismatch")
+            if values[4]=="orderbook":
+                if values[8] is not None or values[9] is not None or values[10]!="BOOK":
+                    raise ValueError("Invalid book causal metadata")
+                books[seq]=(sid,values[3]);books_n+=1
+            else:
+                ident=(values[4],values[5],values[7])
+                if ident in trade_ids:
+                    raise ValueError("Archived repeated public trade IDs")
+                trade_ids.add(ident);trades+=1
+                ref=values[8]
+                if ref is None:
+                    if values[10]!="NO_CAUSAL_BOOK" or values[9] is not None:
+                        raise ValueError("Invalid unlinked trade metadata")
+                else:
+                    earlier=books.get(ref)
+                    if (earlier is None or earlier[0]!=sid
+                        or not 0<=values[3]-earlier[1]<=MAX_BOOK_TRADE_LAG_MS
+                        or values[9]!=values[3]-earlier[1]
+                        or values[10]!="CAUSAL_VISIBLE_L2_REFERENCE_ONLY"):
+                        raise ValueError("Archived trade has invalid prior-book link")
+            frame_counts[sid]+=1;frames+=1;raw_bytes+=len(raw)
+        else:
+            raise ValueError("Unknown incremental record type")
+    if any(frame_counts[sid]!=row[5] for sid,row in sessions.items()):
+        raise ValueError("Archived session frame count mismatch")
+    expected={"sessions":sessions_n,"frames":frames,"books":books_n,
+              "trades":trades,"raw_bytes":raw_bytes,
+              "first_frame_seq":first_seq,"last_frame_seq":last_seq}
+    if (d["first_session_key"]!=first_key or d["last_session_key"]!=last_key
+        or any(d[k]!=v for k,v in expected.items())):
+        raise ValueError("Segment records diverge from manifest")
+    return {"status":"NEW_SEGMENT_RECORDS_VERIFIED","sessions":sessions_n,
+            "frames":frames,"all_frame_hashes":"PASS"}
+
+
 def verify_chain(root:str|Path,*,restore_to:str|Path|None=None)->dict:
     folder=Path(root).resolve()
     paths,docs=_read_chain(folder)
@@ -282,7 +380,9 @@ def verify_chain(root:str|Path,*,restore_to:str|Path|None=None)->dict:
             raise ValueError("Never restore onto the operational source DB")
         if folder==dest or folder in dest.parents:
             raise ValueError("Restore must not be inside the immutable archive tree")
-        return _load_verified(paths,docs,dest)
+        result=_load_verified(paths,docs,dest)
+        result["chain_fingerprint_sha256"]=chain_fingerprint(paths)
+        return result
     # Restore staging must not live on /tmp: it is a small tmpfs under
     # PrivateTmp and the restored DB outgrows it (sqlite "disk is full"
     # at verify time). Stage beside the archive tree instead, which is
@@ -293,6 +393,7 @@ def verify_chain(root:str|Path,*,restore_to:str|Path|None=None)->dict:
         staging_ctx=tempfile.TemporaryDirectory(prefix="fql-incremental-roundtrip-")
     with staging_ctx as staging:
         result=_load_verified(paths,docs,Path(staging)/"restored.sqlite3")
+    result["chain_fingerprint_sha256"]=chain_fingerprint(paths)
     result["archive_root"]=str(folder)
     result["compressed_total_bytes"]=sum(x["gzip_bytes"] for x in docs)
     result["uncompressed_jsonl_total_bytes"]=sum(x["plaintext_bytes"] for x in docs)
@@ -308,7 +409,12 @@ def _stale_running(row,limit_day:str)->bool:
 
 
 def add_segment(*,live_db:str|Path,root:str|Path,through_date:str|None=None,
-                max_sessions:int=20)->dict:
+                max_sessions:int=20,defer_full_verify:bool=False)->dict:
+    # defer_full_verify is for the backup cycle only: the existing prefix is
+    # seal-checked (manifest chain + payload SHA) and the new segment is
+    # record-verified, while the cycle MUST still run one final full
+    # verify_chain/checkpoint over the finished chain before mirroring.
+    # Standalone callers keep the default full-restore-before-publish.
     source=Path(live_db).resolve()
     if not source.is_file():
         raise FileNotFoundError("Live public WS SQLite DB missing")
@@ -330,7 +436,11 @@ def add_segment(*,live_db:str|Path,root:str|Path,through_date:str|None=None,
         paths,docs=_read_chain(archive_root)
         if docs:
             # Fail closed on previously changed/dropped segments before resume.
-            verify_chain(archive_root)
+            if defer_full_verify:
+                from .websocket_archive_seals import verify_seals
+                verify_seals(archive_root)
+            else:
+                verify_chain(archive_root)
             if Path(docs[0]["source_db"]).resolve()!=source:
                 raise ValueError("Incremental chain points to different live source")
         previous=docs[-1]["last_session_key"] if docs else None
@@ -396,22 +506,30 @@ def add_segment(*,live_db:str|Path,root:str|Path,through_date:str|None=None,
                 for file in (stage/MANIFEST,):
                     with file.open("rb") as fh:os.fsync(fh.fileno())
                 _fsync_directory(stage)
-                # Independently verify a full reconstituted DB before publish,
-                # without rewriting any prior immutable archive.
-                temp_root=Path(tempfile.mkdtemp(prefix=".verify-",dir=archive_root))
-                try:
-                    newdir=temp_root/f"seg-{len(paths)+1:06d}"
-                    shutil.copytree(stage,newdir)
-                    _load_verified(paths+[newdir],docs+[manifest],
-                                   temp_root/"reconstructed.sqlite3")
-                finally:shutil.rmtree(temp_root)
+                if defer_full_verify:
+                    _verify_new_segment(
+                        stage,manifest,previous_key=previous,
+                        previous_frame_seq=(docs[-1]["last_frame_seq"] or 0) if docs else 0)
+                else:
+                    # Independently verify a full reconstituted DB before publish,
+                    # without rewriting any prior immutable archive.
+                    temp_root=Path(tempfile.mkdtemp(prefix=".verify-",dir=archive_root))
+                    try:
+                        newdir=temp_root/f"seg-{len(paths)+1:06d}"
+                        shutil.copytree(stage,newdir)
+                        _load_verified(paths+[newdir],docs+[manifest],
+                                       temp_root/"reconstructed.sqlite3")
+                    finally:shutil.rmtree(temp_root)
                 final=archive_root/f"seg-{len(paths)+1:06d}"
                 if final.exists():raise FileExistsError("Incremental segment exists")
                 os.rename(stage,final)
                 _fsync_directory(archive_root)
             finally:
                 if stage.exists():shutil.rmtree(stage)
-        return {"status":"NEW_INCREMENTAL_SEGMENT_SEALED_AND_RESTORED",
+        return {"status":("NEW_INCREMENTAL_SEGMENT_SEALED_SEGMENT_VERIFIED"
+                          if defer_full_verify else
+                          "NEW_INCREMENTAL_SEGMENT_SEALED_AND_RESTORED"),
+                "full_chain_restore_performed":not defer_full_verify,
                 "segment":str(final),"utc_date":chosen_day,
                 "new_sessions":len(selected),"new_frames":stats["frames"],
                 "compressed_bytes":stats["gzip_bytes"],
