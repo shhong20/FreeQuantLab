@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import io
 import os
+import random
 import time
 from datetime import datetime, timedelta, timezone
 from functools import lru_cache
@@ -46,14 +47,48 @@ def normalize(frame: pd.DataFrame, *, today: str | None = None) -> pd.DataFrame:
     return df
 
 
-def _get(url: str, **kwargs) -> requests.Response:
+_RETRYABLE_STATUS = frozenset({429, 500, 502, 503, 504})
+_MAX_GET_ATTEMPTS = 5
+_MAX_RETRY_DELAY_SECONDS = 60.0
+
+
+def _retry_delay(response, attempt: int) -> float:
+    # Honor an explicit Retry-After (seconds form) within a hard cap;
+    # otherwise exponential backoff 1,2,4,8s plus jitter so parallel
+    # shadow lanes do not retry in lockstep against the same rate limit.
+    raw = None
+    headers = getattr(response, "headers", None) or {}
     try:
-        headers = {"User-Agent": "FreeQuantLab/0.1 (personal research)", **kwargs.pop("headers", {})}
-        response = requests.get(url, timeout=15, headers=headers, **kwargs)
-        response.raise_for_status()
+        raw = headers.get("Retry-After")
+    except AttributeError:
+        raw = None
+    if raw is not None:
+        try:
+            return min(_MAX_RETRY_DELAY_SECONDS, max(0.0, float(raw)))
+        except (TypeError, ValueError):
+            pass
+    return min(30.0, 2.0 ** attempt) + random.uniform(0.0, 1.0)
+
+
+def _get(url: str, **kwargs) -> requests.Response:
+    headers = {"User-Agent": "FreeQuantLab/0.1 (personal research)", **kwargs.pop("headers", {})}
+    for attempt in range(_MAX_GET_ATTEMPTS):
+        try:
+            response = requests.get(url, timeout=15, headers=headers, **kwargs)
+        except requests.RequestException as exc:
+            if attempt + 1 >= _MAX_GET_ATTEMPTS:
+                raise DataError(f"Market data request failed: {url}: {exc}") from exc
+            time.sleep(_retry_delay(None, attempt))
+            continue
+        if response.status_code in _RETRYABLE_STATUS and attempt + 1 < _MAX_GET_ATTEMPTS:
+            time.sleep(_retry_delay(response, attempt))
+            continue
+        try:
+            response.raise_for_status()
+        except requests.RequestException as exc:
+            raise DataError(f"Market data request failed: {url}: {exc}") from exc
         return response
-    except requests.RequestException as exc:
-        raise DataError(f"Market data request failed: {url}: {exc}") from exc
+    raise DataError(f"Market data request failed: {url}: retries exhausted")
 
 
 def upbit_daily(market: str, bars: int = 800, *, now: datetime | None = None) -> pd.DataFrame:
