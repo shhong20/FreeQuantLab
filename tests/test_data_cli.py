@@ -78,3 +78,45 @@ def test_freeze_and_forward_paper_end_to_end_offline(monkeypatch, tmp_path):
     with sqlite3.connect(db) as con:
         assert con.execute("SELECT COUNT(*) FROM decisions").fetchone()[0] == 1
     assert cli.main(shared + ["status", "--symbol", "KRW-BTC"]) == 0
+
+
+class _StatusResponse:
+    def __init__(self, status_code, headers=None):
+        self.status_code = status_code
+        self.headers = headers or {}
+    def raise_for_status(self):
+        if self.status_code >= 400:
+            raise data.requests.HTTPError(f"{self.status_code} error")
+
+
+def test_get_retries_429_with_backoff_then_succeeds(monkeypatch):
+    responses = [_StatusResponse(429), _StatusResponse(429), _StatusResponse(200)]
+    sleeps = []
+    monkeypatch.setattr(data.requests, "get", lambda url, **kw: responses.pop(0))
+    monkeypatch.setattr(data.time, "sleep", sleeps.append)
+    monkeypatch.setattr(data.random, "uniform", lambda a, b: 0.0)
+    assert data._get("https://example.invalid/x").status_code == 200
+    assert sleeps == [1.0, 2.0]
+
+
+def test_get_honors_retry_after_and_caps_attempts(monkeypatch):
+    sleeps = []
+    monkeypatch.setattr(
+        data.requests, "get",
+        lambda url, **kw: _StatusResponse(429, {"Retry-After": "7"}))
+    monkeypatch.setattr(data.time, "sleep", sleeps.append)
+    with pytest.raises(data.DataError, match="429"):
+        data._get("https://example.invalid/x")
+    assert sleeps == [7.0, 7.0, 7.0, 7.0]
+
+
+def test_get_does_not_retry_non_retryable_status(monkeypatch):
+    calls = []
+    def fake_get(url, **kw):
+        calls.append(url)
+        return _StatusResponse(404)
+    monkeypatch.setattr(data.requests, "get", fake_get)
+    monkeypatch.setattr(data.time, "sleep", lambda s: (_ for _ in ()).throw(AssertionError("slept")))
+    with pytest.raises(data.DataError, match="404"):
+        data._get("https://example.invalid/x")
+    assert len(calls) == 1

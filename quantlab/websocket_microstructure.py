@@ -203,6 +203,7 @@ def capture(db:str|Path,*,duration:int=20,
     counts={"frames":0,"books":0,"trades":0,"duplicates":0,
             "causal_trade_links":0,"unlinked_trades":0,"rejected":0,
             "reconnects":0}
+    rejected_reasons={}
     book_cache={}
     ws=None;status="INCOMPLETE";error=None
     with conn:
@@ -243,12 +244,19 @@ def capture(db:str|Path,*,duration:int=20,
             now=clock()
             try:
                 frame=validate_frame(raw,now)
-            except ValueError:
+            except ValueError as exc:
                 counts["rejected"]+=1
-                # A malformed item may be an error/unsupported protocol;
+                # Keep the exact rejection reason: clock-skew rejects
+                # (stale/future exchange timestamp) must not be
+                # misreported as malformed protocol messages.
+                reason=(str(exc).split(":")[0][:120] or type(exc).__name__)
+                rejected_reasons[reason]=rejected_reasons.get(reason,0)+1
+                # A rejected item may be an error/unsupported protocol;
                 # never report a clean continuous capture for it.
                 if counts["rejected"]>20:
-                    raise ValueError("Too many malformed WebSocket messages")
+                    top=max(rejected_reasons.items(),key=lambda kv:kv[1])
+                    raise ValueError(
+                        f"Too many rejected WebSocket messages: {top[0]} x{top[1]}")
                 continue
             with conn:
                 append_validated(conn,session_id,frame,book_cache,counts)
@@ -277,6 +285,7 @@ def capture(db:str|Path,*,duration:int=20,
                  counts["duplicates"],counts["reconnects"],error or "",session_id))
         conn.close()
     return {"session_id":session_id,"status":status,**counts,
+            "rejected_reasons":rejected_reasons,
             "failure":error,"read_only_public":True,
             "missing_between_sessions_not_backfilled":True,
             "actual_customer_order_fills":0}

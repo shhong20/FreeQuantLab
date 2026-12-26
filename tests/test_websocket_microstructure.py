@@ -233,3 +233,19 @@ def test_public_websocket_service_is_bounded_and_independent():
     assert "--audit --audit-hours 2 --require-recent-seconds 2400" in z
     assert "websocket_quality --enforce" in z
     assert "freequant-shadow" not in x+y+z
+
+
+def test_future_timestamp_rejects_report_clock_reason_not_malformed(tmp_path):
+    # Exchange stamps >3s ahead of receipt (host clock behind) must be
+    # surfaced as the stale/future reason, not "malformed messages",
+    # while still failing closed after the rejection bound.
+    t = SimClock()
+    frames = [book(ts=BASE + 60_000) for _ in range(25)]
+    r = capture(tmp_path / "skew.db", duration=10,
+                socket_factory=lambda: DummySocket(t, frames),
+                clock=t.ms, mono=t.mono)
+    assert r["status"] == "CAPTURE_FAILED"
+    assert r["rejected"] == 21
+    assert r["rejected_reasons"] == {"Stale/future exchange orderbook": 21}
+    assert "Stale/future" in r["failure"]
+    assert "malformed" not in r["failure"]
